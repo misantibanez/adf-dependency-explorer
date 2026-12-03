@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -24,7 +25,41 @@ RUN = {"pipelineName": "A", "runId": "run1", "runStart": "2026-11-01T00:00:00Z",
        "status": "Failed", "lastUpdated": "2026-11-01T00:01:00Z", "parameters": {"password": "DO_NOT_EXPORT"}}
 
 
+def mock_windows_cli(directory, source):
+    root = Path(directory)
+    venv.EnvBuilder(with_pip=False).create(root)
+    package = root / "Lib" / "site-packages" / "azure" / "cli"
+    package.mkdir(parents=True)
+    (package / "__main__.py").write_text(source, encoding="utf-8")
+    wbin = root / "Scripts" / "wbin"
+    wbin.mkdir()
+    (wbin / "az.cmd").write_text(
+        '@echo off\n"%~dp0..\\python.exe" -IBm azure.cli %*\n', encoding="ascii"
+    )
+    return wbin
+
+
 class TransportTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Verifies Windows pagination without cmd.exe parsing")
+    def test_windows_pagination_preserves_skip_token_and_shell_characters(self):
+        url = f"{BASE}/pipelines?api-version=2018-06-01"
+        next_url = url + "&%24skipToken=abc%25DEF%25&(page=2)|token"
+        source = f"""
+import json
+import sys
+url = sys.argv[sys.argv.index("--url") + 1]
+if url == {url!r}:
+    print(json.dumps({{"value": [{{"name": "A"}}], "nextLink": {next_url!r}}}))
+elif url == {next_url!r}:
+    print(json.dumps({{"value": [{{"name": "B"}}]}}))
+else:
+    sys.exit(9)
+"""
+        with tempfile.TemporaryDirectory(prefix="adf cli pagination ") as directory:
+            wbin = mock_windows_cli(directory, source)
+            with patch("adf_api.shutil.which", return_value=str(wbin / "az.cmd")):
+                self.assertEqual(adf_api.collection(url, BASE), [{"name": "A"}, {"name": "B"}])
+
     def test_collection_follows_pages_and_rejects_escape_loops_and_invalid_pages(self):
         url = f"{BASE}/pipelines?api-version=2018-06-01"
         with patch("adf_api.azure_json", side_effect=[
@@ -60,7 +95,7 @@ class TransportTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 1 if mode == "denied" else 0,
                                                    "{}" if mode != "invalid" else "not JSON", "DO_NOT_EXPORT")
 
-            with self.subTest(mode=mode), patch("adf_api.shutil.which", return_value="az.cmd"), \
+            with self.subTest(mode=mode), patch("adf_api.shutil.which", return_value="az"), \
                     patch("adf_api.subprocess.run", side_effect=execute):
                 if mode == "success":
                     self.assertEqual(adf_api.azure_json(["rest"], {"query": "safe"}), {})
@@ -73,6 +108,16 @@ class TransportTests(unittest.TestCase):
         with patch("adf_api.shutil.which", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "Azure CLI"):
                 adf_api.azure_json(["account", "list"])
+
+    @unittest.skipUnless(os.name == "nt", "Verifies unsupported Windows CLI installations")
+    def test_windows_cmd_without_bundled_python_fails_without_running_a_shell(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = Path(directory) / "wbin" / "az.cmd"
+            with patch("adf_api.shutil.which", return_value=str(launcher)), \
+                    patch("adf_api.subprocess.run") as execute:
+                with self.assertRaisesRegex(RuntimeError, "Python.*Azure CLI"):
+                    adf_api.azure_json(["account", "list"])
+                execute.assert_not_called()
 
 
 class InventoryTests(unittest.TestCase):
@@ -238,17 +283,120 @@ class HistoryTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Verifies full Windows inventory pagination")
+    def test_windows_export_and_node_inventory_follow_all_collection_pages(self):
+        responses = {}
+
+        def pages(scope, kind, rows):
+            url = f"{scope}/{kind}?api-version={adf_api.API_VERSION}"
+            next_url = url + "&%24skipToken=abc%25DEF%25&(page=2)|token"
+            responses[url] = {"value": rows[:1], "nextLink": next_url}
+            responses[next_url] = {"value": rows[1:]}
+
+        for kind in export.COLLECTIONS:
+            pages(BASE, kind, [{"name": name, "properties": {"type": "FixtureType"}} for name in ("A", "B")])
+        pages(BASE, "managedVirtualNetworks", [{"name": "default"}, {"name": "other"}])
+        for network in ("default", "other"):
+            pages(f"{BASE}/managedVirtualNetworks/{network}", "managedPrivateEndpoints", [
+                {"name": name, "properties": {"fqdns": ["lake.dfs.core.windows.net"]}} for name in ("A", "B")
+            ])
+        source = f"""
+import json
+import sys
+responses = {responses!r}
+url = sys.argv[sys.argv.index("--url") + 1]
+if url not in responses:
+    sys.exit(9)
+print(json.dumps(responses[url]))
+"""
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory(prefix="adf inventory pagination ") as directory:
+            wbin = mock_windows_cli(directory, source)
+            environment = {**os.environ, "PATH": str(wbin) + os.pathsep + os.environ.get("PATH", ""),
+                           "ADF_BACKEND": "python", "PYTHON": sys.executable,
+                           "PYTHONDONTWRITEBYTECODE": "1"}
+            output = Path(directory) / "inventory.json"
+            result = subprocess.run(
+                [sys.executable, str(root / "export_adf_inventory.py"), "--subscription-id", SUBSCRIPTION,
+                 "--resource-group-name", PARAMS[1], "--factory-name", PARAMS[2], "--output-path", str(output)],
+                env=environment, capture_output=True, encoding="utf-8", timeout=60, check=False, cwd=root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            snapshot = json.loads(output.read_text(encoding="utf-8"))
+            for kind in export.COLLECTIONS:
+                self.assertEqual([row["name"] for row in snapshot["collections"][kind]], ["A", "B"])
+            self.assertEqual([row["name"] for row in snapshot["collections"]["managedPrivateEndpoints"]],
+                             ["default/A", "default/B", "other/A", "other/B"])
+            self.assertTrue(all(snapshot["metadata"]["completeness"].values()))
+            result = subprocess.run(
+                ["node", "-e", f"""
+require('./server.js').queryAzure('inventory', {{
+  SubscriptionId: {json.dumps(SUBSCRIPTION)}, ResourceGroupName: "rg-test", FactoryName: "adf-test"
+}}).then(result => {{
+  require('./graph.js').buildGraph(result);
+  console.log(JSON.stringify(result));
+}}).catch(error => {{ console.error(error.message); process.exitCode = 1; }});
+"""], env=environment, capture_output=True, encoding="utf-8", timeout=60, check=False, cwd=root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["collections"], snapshot["collections"])
+
+    @unittest.skipUnless(os.name == "nt", "Verifies Windows history continuation and body files")
+    def test_windows_history_export_and_node_preserve_continuation_token(self):
+        token = 'abc&%24skipToken=(page)|"quoted"'
+        source = f"""
+import json
+import sys
+from pathlib import Path
+body = json.loads(Path(sys.argv[sys.argv.index("--body") + 1][1:]).read_text(encoding="utf-8"))
+if "continuationToken" not in body:
+    print(json.dumps({{"value": [{RUN!r}], "continuationToken": {token!r}}}))
+elif body["continuationToken"] == {token!r}:
+    print(json.dumps({{"value": []}}))
+else:
+    sys.exit(9)
+"""
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory(prefix="adf history pagination ") as directory:
+            wbin = mock_windows_cli(directory, source)
+            environment = {**os.environ, "PATH": str(wbin) + os.pathsep + os.environ.get("PATH", ""),
+                           "ADF_BACKEND": "python", "PYTHON": sys.executable,
+                           "PYTHONDONTWRITEBYTECODE": "1"}
+            commands = [
+                [sys.executable, str(root / "pipeline_history.py"), "--subscription-id", SUBSCRIPTION,
+                 "--resource-group-name", PARAMS[1], "--factory-name", PARAMS[2]],
+                ["node", "-e", f"""
+require('./server.js').queryAzure('history', {{
+  SubscriptionId: {json.dumps(SUBSCRIPTION)}, ResourceGroupName: "rg-test", FactoryName: "adf-test"
+}}).then(result => console.log(JSON.stringify(result)))
+  .catch(error => {{ console.error(error.message); process.exitCode = 1; }});
+"""],
+            ]
+            for command in commands:
+                with self.subTest(entrypoint=command[0]):
+                    result = subprocess.run(
+                        command, env=environment, capture_output=True, encoding="utf-8", timeout=30,
+                        check=False, cwd=root,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    history = json.loads(result.stdout)
+                    self.assertTrue(history["complete"])
+                    self.assertEqual(len(history["runs"]), 1)
+                    self.assertNotIn("DO_NOT_EXPORT", result.stdout)
+
     @unittest.skipUnless(os.name == "nt", "Verifies the Windows Azure CLI launcher boundary")
     def test_node_invokes_python_worker_with_mock_windows_azure_cli(self):
         expected = {"subscriptions": [{"id": SUBSCRIPTION, "name": "Test", "tenantId": WORKSPACE}]}
         accounts = [{"state": "Enabled", **expected["subscriptions"][0]}]
         with tempfile.TemporaryDirectory(prefix="adf python cli ") as directory:
-            Path(directory, "az.cmd").write_text(
-                "@echo off\n"
-                "if not \"%~1 %~2\"==\"account list\" exit /b 9\n"
-                f"echo {json.dumps(accounts)}\n", encoding="ascii"
-            )
-            environment = {**os.environ, "PATH": directory + os.pathsep + os.environ.get("PATH", ""),
+            wbin = mock_windows_cli(directory, f"""
+import json
+import sys
+if sys.argv[1:3] != ["account", "list"]:
+    sys.exit(9)
+print(json.dumps({accounts!r}))
+""")
+            environment = {**os.environ, "PATH": str(wbin) + os.pathsep + os.environ.get("PATH", ""),
                            "ADF_BACKEND": "python", "PYTHON": sys.executable,
                            "PYTHONDONTWRITEBYTECODE": "1"}
             result = subprocess.run(

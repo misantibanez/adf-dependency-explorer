@@ -1,6 +1,7 @@
 """Shared read-only Azure CLI transport for the Python ADF scripts."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -21,6 +22,16 @@ def azure_json(args: list[str], body: dict | None = None) -> object:
     executable = shutil.which("az")
     if not executable:
         raise RuntimeError("Azure CLI no esta instalado. Instalarlo y ejecutar az login.")
+    command = [executable]
+    if os.name == "nt" and Path(executable).suffix.lower() in (".cmd", ".bat"):
+        # Bypass cmd.exe: nextLink URLs contain shell operators and percent escapes.
+        cli_python = Path(executable).resolve().parent.parent / "python.exe"
+        if not cli_python.is_file():
+            raise RuntimeError(
+                "No se encontro el Python incluido en Azure CLI. "
+                "Usar la instalacion oficial de Azure CLI para Windows."
+            )
+        command = [str(cli_python), "-IBm", "azure.cli"]
     body_path = None
     try:
         if body is not None:
@@ -29,7 +40,7 @@ def azure_json(args: list[str], body: dict | None = None) -> object:
                 json.dump(body, stream, ensure_ascii=True)
             args = [*args, "--headers", "Content-Type=application/json", "--body", f"@{body_path}"]
         result = subprocess.run(
-            [executable, *args, "--only-show-errors", "--output", "json"],
+            [*command, *args, "--only-show-errors", "--output", "json"],
             capture_output=True, encoding="utf-8", timeout=290, check=False,
         )
         if result.returncode:

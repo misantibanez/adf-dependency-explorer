@@ -63,6 +63,26 @@ ejecucion ni codigo; conserva las marcas de referencias dinamicas y scripts
 no inspeccionados. Si falla una lectura no devuelve un inventario o historial
 parcial. Node.js sigue siendo necesario para consultar Azure desde el portal.
 
+En Windows, el backend Python usa directamente el Python incluido en la
+instalacion oficial de Azure CLI, sin pasar por `az.cmd`. Esto conserva las
+URLs de paginacion (`nextLink`, incluidos `&` y `%24skipToken`) sin que Windows
+las interprete como comandos. Se reutiliza la misma sesion de `az login`.
+Si no encuentra ese ejecutable junto a la instalacion de CLI, muestra un error
+explicito en lugar de ejecutar la consulta mediante un shell.
+La correccion se comparte entre el portal (`ADF_BACKEND=python`), la exportacion
+de inventario y el historial de pipelines/Log Analytics; no requiere cambios en
+sus comandos ni paquetes adicionales. Los tokens de continuacion del historial
+se envian en un archivo JSON temporal, no como texto interpretado por Windows.
+
+Para actualizar una copia existente, detener primero el servidor con Ctrl+C y
+ejecutar `git pull --ff-only` si no hay cambios locales pendientes. Tambien se
+puede clonar el repositorio en una carpeta nueva. Para reiniciar con Python:
+
+```powershell
+$env:ADF_BACKEND = "python"
+node .\server.js
+```
+
 Abrir **http://127.0.0.1:8765** (no el archivo HTML):
 
 1. Pulsar **Cargar suscripciones**.
