@@ -31,7 +31,8 @@ def azure_json(args: list[str], body: dict | None = None) -> object:
                 "No se encontro el Python incluido en Azure CLI. "
                 "Usar la instalacion oficial de Azure CLI para Windows."
             )
-        command = [str(cli_python), "-IBm", "azure.cli"]
+        # Isolated mode ignores PYTHONUTF8, so select UTF-8 explicitly for CLI output.
+        command = [str(cli_python), "-I", "-B", "-X", "utf8", "-m", "azure.cli"]
     body_path = None
     try:
         if body is not None:

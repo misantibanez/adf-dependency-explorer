@@ -119,6 +119,31 @@ else:
                     adf_api.azure_json(["account", "list"])
                 execute.assert_not_called()
 
+    @unittest.skipUnless(os.name == "nt", "Verifies Windows CLI Unicode output and diagnostics")
+    def test_windows_cli_preserves_unicode_and_handles_accented_errors_without_reader_failures(self):
+        source = """
+import json
+import sys
+print("Diagn\\u00f3stico DO_NOT_EXPORT", file=sys.stderr)
+if sys.argv[1] == "fail":
+    sys.exit(1)
+print(json.dumps({"name": "Per\\u00fa \\u65e5\\u672c"}, ensure_ascii=False))
+"""
+        with tempfile.TemporaryDirectory(prefix="adf cli unicode ") as directory:
+            wbin = mock_windows_cli(directory, source)
+            for operation in ("success", "fail"):
+                errors = io.StringIO()
+                with self.subTest(operation=operation), \
+                        patch("adf_api.shutil.which", return_value=str(wbin / "az.cmd")), \
+                        contextlib.redirect_stderr(errors):
+                    if operation == "success":
+                        self.assertEqual(adf_api.azure_json([operation]), {"name": "Per\u00fa \u65e5\u672c"})
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "Fallo Azure CLI") as caught:
+                            adf_api.azure_json([operation])
+                        self.assertNotIn("DO_NOT_EXPORT", str(caught.exception))
+                    self.assertEqual(errors.getvalue(), "")
+
 
 class InventoryTests(unittest.TestCase):
     def mock_collection(self, url, scope):
@@ -386,7 +411,7 @@ require('./server.js').queryAzure('history', {{
 
     @unittest.skipUnless(os.name == "nt", "Verifies the Windows Azure CLI launcher boundary")
     def test_node_invokes_python_worker_with_mock_windows_azure_cli(self):
-        expected = {"subscriptions": [{"id": SUBSCRIPTION, "name": "Test", "tenantId": WORKSPACE}]}
+        expected = {"subscriptions": [{"id": SUBSCRIPTION, "name": "Suscripci\u00f3n Per\u00fa", "tenantId": WORKSPACE}]}
         accounts = [{"state": "Enabled", **expected["subscriptions"][0]}]
         with tempfile.TemporaryDirectory(prefix="adf python cli ") as directory:
             wbin = mock_windows_cli(directory, f"""
@@ -394,7 +419,7 @@ import json
 import sys
 if sys.argv[1:3] != ["account", "list"]:
     sys.exit(9)
-print(json.dumps({accounts!r}))
+print(json.dumps({accounts!r}, ensure_ascii=False))
 """)
             environment = {**os.environ, "PATH": str(wbin) + os.pathsep + os.environ.get("PATH", ""),
                            "ADF_BACKEND": "python", "PYTHON": sys.executable,

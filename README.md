@@ -67,6 +67,10 @@ En Windows, el backend Python usa directamente el Python incluido en la
 instalacion oficial de Azure CLI, sin pasar por `az.cmd`. Esto conserva las
 URLs de paginacion (`nextLink`, incluidos `&` y `%24skipToken`) sin que Windows
 las interprete como comandos. Se reutiliza la misma sesion de `az login`.
+El proceso de CLI se inicia en modo UTF-8 explicito para leer nombres con
+acentos y otros caracteres Unicode, tanto en las respuestas como en los
+diagnosticos, sin depender de la pagina de codigos de Windows. No hace falta
+cambiar `chcp` ni configurar variables de codificacion.
 Si no encuentra ese ejecutable junto a la instalacion de CLI, muestra un error
 explicito en lugar de ejecutar la consulta mediante un shell.
 La correccion se comparte entre el portal (`ADF_BACKEND=python`), la exportacion
