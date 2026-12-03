@@ -4,7 +4,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const http = require("node:http");
-const { createServer, factoryParameters, queryCommand } = require("../server.js");
+const os = require("node:os");
+const { execFile } = require("node:child_process");
+const { createServer, factoryParameters, queryCommand, queryAzure, queryOptions } = require("../server.js");
 const subscriptionId = "11111111-1111-1111-1111-111111111111";
 const factoryId = `/subscriptions/${subscriptionId}/resourceGroups/rg-test/providers/Microsoft.DataFactory/factories/adf-test`;
 const snapshot = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "valid-inventory.json"), "utf8"));
@@ -24,6 +26,141 @@ test("backend selector preserves PowerShell arguments and maps Python flags with
     "--log-table", "AzureDiagnostics"]);
   assert.throws(() => queryCommand("subscriptions", {}, "invalid"), /ADF_BACKEND/);
   assert.throws(() => queryCommand("subscriptions", { Unexpected: "x" }, "python"), /no permitido/);
+});
+
+test("Azure query limits default to 20 minutes and 64 MiB and validate timeout configuration", async t => {
+  const previous = process.env.ADF_QUERY_TIMEOUT_MINUTES;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ADF_QUERY_TIMEOUT_MINUTES;
+    else process.env.ADF_QUERY_TIMEOUT_MINUTES = previous;
+  });
+  delete process.env.ADF_QUERY_TIMEOUT_MINUTES;
+  for (const [value, timeout] of [[undefined, 1200000], ["30", 1800000]]) {
+    if (value !== undefined) process.env.ADF_QUERY_TIMEOUT_MINUTES = value;
+    await queryAzure("subscriptions", {}, (_executable, _args, options, done) => {
+      assert.equal(options.timeout, timeout);
+      assert.equal(options.maxBuffer, 64 * 1024 * 1024);
+      done(null, '{"subscriptions":[]}');
+    });
+  }
+  for (const value of ["", "0", "-1", "1.5", "NaN", "Infinity", "35792"]) {
+    assert.throws(() => queryOptions(value), /ADF_QUERY_TIMEOUT_MINUTES/);
+  }
+});
+
+test("Azure query errors distinguish budgets, execution, invalid JSON and structured CLI failures", async () => {
+  const cases = [
+    [{ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true, signal: "SIGTERM" }, "{}", "ADF_QUERY_SIZE", /64 MiB/],
+    [{ killed: true, signal: "SIGTERM" }, JSON.stringify(snapshot), "ADF_QUERY_TIMEOUT", /excedio .* minutos/],
+    [{ code: "ENOENT" }, "", "ADF_QUERY_START", /No se pudo iniciar/],
+    [{ code: 1 }, JSON.stringify(snapshot), "ADF_QUERY_EXECUTION", /Fallo la ejecucion/],
+    [{ code: 1 }, "not JSON", "ADF_QUERY_EXECUTION", /Fallo la ejecucion/],
+    [null, "not JSON", "ADF_QUERY_JSON", /JSON valido/],
+    [null, "null", "ADF_QUERY_JSON", /objeto JSON/],
+    [null, "[]", "ADF_QUERY_JSON", /objeto JSON/],
+    [{ code: 1 }, '{"error":"Fallo Azure CLI. Revisar az login."}', "ADF_QUERY_FAILED", /Fallo Azure CLI/]
+  ];
+  for (const [failure, stdout, code, message] of cases) {
+    await assert.rejects(queryAzure("inventory", {}, (_executable, _args, _options, done) => {
+      done(failure, stdout, "DO_NOT_FORWARD_RAW_STDERR");
+    }), error => {
+      assert.equal(error.code, code);
+      assert.match(error.message, message);
+      assert.ok(!error.message.includes("DO_NOT_FORWARD"));
+      return true;
+    });
+  }
+});
+
+test("Azure query accepts exactly 64 MiB but rejects one extra byte even with a valid JSON prefix", { timeout: 30000 }, async () => {
+  const text = JSON.stringify(snapshot);
+  const limit = 64 * 1024 * 1024;
+  for (const size of [limit, limit + 1]) {
+    const result = queryAzure("inventory", {}, (_executable, _args, options, done) =>
+      execFile(process.execPath, ["-e",
+        `process.stdout.write(${JSON.stringify(text)}); process.stdout.write(" ".repeat(${size - Buffer.byteLength(text)}));`
+      ], options, done));
+    if (size === limit) assert.deepEqual(await result, snapshot);
+    else await assert.rejects(result, error => error.code === "ADF_QUERY_SIZE");
+  }
+});
+
+test("Azure query classifies a real process timeout without returning partial JSON", async () => {
+  await assert.rejects(queryAzure("inventory", {}, (_executable, _args, options, done) =>
+    execFile(process.execPath, ["-e", 'process.stdout.write("{}"); setTimeout(() => {}, 10000);'],
+      { ...options, timeout: 50 }, done)), error => error.code === "ADF_QUERY_TIMEOUT");
+});
+
+async function inProcessPortal(query, inventoryDir = null) {
+  const server = createServer(query, inventoryDir);
+  const headers = { host: "127.0.0.1:8765", "x-adf-client": "portal" };
+  const get = route => new Promise(resolve => {
+    server.emit("request", { method: "GET", url: route, headers }, {
+      socket: { localPort: 8765 },
+      writeHead(status) { this.status = status; },
+      end(body) { resolve({ status: this.status, data: JSON.parse(body) }); }
+    });
+  });
+  headers["x-adf-token"] = (await get("/api/session")).data.token;
+  return get;
+}
+
+test("inventory backup saves a complete reusable JSON before success without duplicate Azure queries", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "adf-inventory-backup-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  let queries = 0;
+  const get = await inProcessPortal(async () => { queries++; return snapshot; }, path.join(directory, "saved"));
+  const paths = new Set();
+  for (let i = 0; i < 2; i++) {
+    const response = await get(`/api/inventory?factoryId=${encodeURIComponent(factoryId)}`);
+    assert.equal(response.status, 200);
+    const saved = response.data.backupPath;
+    paths.add(saved);
+    assert.equal(path.dirname(saved), path.join(directory, "saved"));
+    assert.match(path.basename(saved), /^adf-inventory-adf-test-.*\.json$/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(saved, "utf8")), snapshot);
+    assert.deepEqual(response.data.collections, snapshot.collections);
+    assert.equal((await get(`/${path.basename(saved)}`)).status, 404);
+  }
+  assert.equal(queries, 2);
+  assert.equal(paths.size, 2);
+  assert.equal(fs.readdirSync(path.join(directory, "saved")).length, 2);
+});
+
+test("inventory backup rejects query and validation failures without saving partial data and releases busy state", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "adf-inventory-failure-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  for (const failure of ["ADF_QUERY_TIMEOUT", "ADF_QUERY_SIZE", "ADF_QUERY_JSON", "ADF_QUERY_EXECUTION", "invalid"]) {
+    let first = true;
+    const get = await inProcessPortal(async () => {
+      if (!first) return snapshot;
+      first = false;
+      if (failure === "invalid") return { schemaVersion: 1, collections: { pipelines: [{}] } };
+      throw Object.assign(new Error(failure), { code: failure });
+    }, path.join(directory, failure));
+    const route = `/api/inventory?factoryId=${encodeURIComponent(factoryId)}`;
+    assert.equal((await get(route)).status, 502);
+    assert.equal(fs.existsSync(path.join(directory, failure)), false);
+    const response = await get(route);
+    assert.equal(response.status, 200);
+    assert.ok(fs.existsSync(response.data.backupPath));
+  }
+});
+
+test("inventory backup write failures are explicit, do not report success and allow retry", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "adf-backup-write-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const destination = path.join(directory, "not-a-directory");
+  fs.writeFileSync(destination, "previous");
+  const get = await inProcessPortal(async () => snapshot, destination);
+  const route = `/api/inventory?factoryId=${encodeURIComponent(factoryId)}`;
+  const failed = await get(route);
+  assert.equal(failed.status, 502);
+  assert.match(failed.data.error, /No se pudo guardar.*ADF_INVENTORY_DIR/);
+  assert.equal(fs.readFileSync(destination, "utf8"), "previous");
+  fs.unlinkSync(destination);
+  assert.equal((await get(route)).status, 200);
+  assert.throws(() => createServer(async () => snapshot, "relative-folder"), /ruta absoluta/);
 });
 
 async function fixture(t, query) {

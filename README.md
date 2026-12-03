@@ -106,9 +106,46 @@ Errores conservan el grafo anterior y muestran una advertencia explicita.
 
 El navegador llama solo al servidor local. El servidor consulta Azure via
 PowerShell o Python/Azure CLI, reutiliza el extractor seleccionado y la misma proyeccion de
-metadatos. No devuelve tokens Azure ni guarda inventarios en el servidor.
-Se mantiene una sola consulta a la vez; limite de cinco minutos/40 MB por consulta.
+metadatos. No devuelve tokens Azure; solo guarda respaldos locales cuando se
+configura `ADF_INVENTORY_DIR`.
+Se mantiene una sola consulta a la vez; el proceso de consulta tiene un limite
+predeterminado de **20 minutos** y **64 MiB de salida**. El portal distingue
+tiempo agotado, salida demasiado grande, fallo al iniciar/ejecutar el backend
+y JSON invalido; nunca carga un inventario parcial.
 No se instala ninguna dependencia npm ni se despliega nada en Azure.
+
+Para cambiar el tiempo maximo, definir `ADF_QUERY_TIMEOUT_MINUTES` antes de
+iniciar Node. Debe ser un entero entre 1 y 35791 (limite del temporizador de
+Node.js). Este tiempo es para toda la extraccion; el backend Python mantiene
+su limite independiente de 290 segundos por llamada a Azure CLI.
+
+### Guardar un respaldo al analizar ADF
+
+Para conservar el JSON automaticamente, configurar `ADF_INVENTORY_DIR` con una
+ruta absoluta del equipo donde corre Node, preferiblemente fuera del repositorio:
+
+```powershell
+$env:ADF_BACKEND = "python"
+$env:ADF_QUERY_TIMEOUT_MINUTES = "20"
+$env:ADF_INVENTORY_DIR = "D:\ADF\Inventarios"
+node .\server.js
+```
+
+Al pulsar **Analizar ADF**, se consulta Azure una sola vez. Tras completar y
+validar la extraccion, se guarda un JSON compacto con factory, fecha UTC y
+sufijo unico; luego se entrega ese mismo inventario al portal. El archivo puede
+importarse posteriormente mediante **Importar inventario JSON**. No incluye
+el historial de ejecuciones, que se consulta por separado.
+
+La carpeta se crea si no existe. El respaldo se escribe primero como `.partial`
+y solo se publica como `.json` al completar la escritura. Si falla la extraccion,
+la validacion o el guardado, el portal conserva el inventario anterior y muestra
+un error. El estado de la consulta indica la ruta del respaldo guardado.
+Los respaldos no se sirven por HTTP ni se borran automaticamente; proteger la
+carpeta y gestionar su retencion segun las politicas de datos internos.
+
+Sin `ADF_INVENTORY_DIR`, se mantiene el analisis sin respaldo automatico y el
+portal lo indica expresamente. Reiniciar Node despues de cambiar estas variables.
 
 El servidor escucha exclusivamente en `127.0.0.1`, verifica Host/origen y exige
 un token efimero de sesion para consultas; no permite CORS, comandos arbitrarios,

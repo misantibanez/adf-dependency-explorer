@@ -323,7 +323,9 @@ $("azure-analyze").addEventListener("click", () => {
   azureAction(`Leyendo pipelines, datasets, servicios, runtimes, triggers y data flows de ${chosen}. Puede tardar varios minutos...`, async () => {
     const snapshot = await azureRequest(`/api/inventory?factoryId=${encodeURIComponent(id)}`);
     load(snapshot);
-    $("azure-status").textContent = `Datos reales cargados: ${snapshot.metadata.factoryName}. Extraido: ${snapshot.metadata.exportedAt}. Pulsa Analizar ADF para actualizar.`;
+    const backup = snapshot.backupPath ? `Respaldo guardado: ${snapshot.backupPath}.` :
+      "Respaldo automatico no configurado; define ADF_INVENTORY_DIR antes de iniciar el servidor para guardar el JSON.";
+    $("azure-status").textContent = `Datos reales cargados: ${snapshot.metadata.factoryName}. Extraido: ${snapshot.metadata.exportedAt}. ${backup} Pulsa Analizar ADF para actualizar.`;
   });
 });
 if (localServer) $("azure-status").textContent = "Ejecuta az login en la terminal y pulsa Cargar suscripciones. No se solicitan ni guardan credenciales en el portal.";

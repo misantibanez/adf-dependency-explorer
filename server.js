@@ -1,6 +1,6 @@
 "use strict";
 const http = require("node:http");
-const { readFile } = require("node:fs/promises");
+const { readFile, mkdir, open, rename, unlink } = require("node:fs/promises");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { randomBytes, timingSafeEqual } = require("node:crypto");
@@ -21,14 +21,45 @@ function queryCommand(operation, params = {}, backend = process.env.ADF_BACKEND 
   }
   return { executable: isPython ? python : "pwsh", args, backend };
 }
-function queryAzure(operation, params = {}) {
+function queryOptions(timeoutMinutes = process.env.ADF_QUERY_TIMEOUT_MINUTES ?? "20") {
+  const minutes = Number(timeoutMinutes);
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > Math.floor(2147483647 / 60000)) {
+    throw new Error("ADF_QUERY_TIMEOUT_MINUTES debe ser un entero entre 1 y 35791.");
+  }
+  return { windowsHide: true, timeout: minutes * 60000, maxBuffer: 64 * 1024 * 1024 };
+}
+function queryAzure(operation, params = {}, execute = execFile) {
   const { executable, args, backend } = queryCommand(operation, params);
+  const options = queryOptions();
+  const runtime = backend === "python" ? "Python 3.10+ (configurable con PYTHON)" : "PowerShell 7 (pwsh)";
   return new Promise((resolve, reject) => {
-    execFile(executable, args, { windowsHide: true, timeout: 300000, maxBuffer: 40 * 1024 * 1024 }, (failure, stdout) => {
+    const fail = (code, message) => reject(Object.assign(new Error(message), { code }));
+    execute(executable, args, options, (failure, stdout) => {
+      if (failure?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        fail("ADF_QUERY_SIZE", "La consulta a Azure supero el limite de salida de 64 MiB. No se cargo un inventario parcial.");
+        return;
+      }
+      if (failure?.killed && failure.signal === "SIGTERM") {
+        fail("ADF_QUERY_TIMEOUT", `La consulta a Azure excedio ${options.timeout / 60000} minutos. Puedes aumentar ADF_QUERY_TIMEOUT_MINUTES y reiniciar el servidor. No se cargo un inventario parcial.`);
+        return;
+      }
+      if (failure?.code === "ENOENT") {
+        fail("ADF_QUERY_START", `No se pudo iniciar ${runtime}. Verifica su instalacion y la ruta del ejecutable.`);
+        return;
+      }
       let result;
       try { result = JSON.parse(stdout); }
-      catch { reject(new Error(`No se pudo consultar Azure. Verifica ${backend === "python" ? "Python 3.10+ y PYTHON" : "PowerShell 7"}, Azure CLI y az login; la consulta puede haber excedido 5 minutos o 40 MB.`)); return; }
-      if (failure || result.error) reject(new Error(result.error || "Fallo la consulta a Azure; no se cargo un inventario parcial."));
+      catch {
+        if (failure) fail("ADF_QUERY_EXECUTION", `Fallo la ejecucion de ${runtime}. Verifica Azure CLI, az login y la terminal del proceso. No se cargo un inventario parcial.`);
+        else fail("ADF_QUERY_JSON", "El backend de Azure no devolvio JSON valido. No se cargo un inventario parcial.");
+        return;
+      }
+      if (!result || typeof result !== "object" || Array.isArray(result)) {
+        fail("ADF_QUERY_JSON", "El backend de Azure no devolvio un objeto JSON valido. No se cargo un inventario parcial.");
+      } else if (Object.hasOwn(result, "error")) {
+        fail("ADF_QUERY_FAILED", typeof result.error === "string" && result.error.trim() ?
+          result.error : "El backend de Azure devolvio un error sin detalle valido.");
+      } else if (failure) fail("ADF_QUERY_EXECUTION", `Fallo la ejecucion de ${runtime}. No se cargo un inventario parcial.`);
       else resolve(result);
     });
   });
@@ -47,7 +78,33 @@ const assets = { "/": ["index.html", "text/html"], "/index.html": ["index.html",
   "/history.js": ["history.js", "text/javascript"],
   "/inventory-session.js": ["inventory-session.js", "text/javascript"] };
 
-function createServer(runQuery = queryAzure) {
+async function saveInventory(snapshot, factoryName, directory) {
+  const name = `adf-inventory-${factoryName}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(8).toString("hex")}.json`;
+  const destination = path.join(directory, name);
+  const temporary = `${destination}.partial`;
+  let created = false;
+  try {
+    await mkdir(directory, { recursive: true });
+    const file = await open(temporary, "wx", 0o600);
+    created = true;
+    try { await file.writeFile(JSON.stringify(snapshot), "utf8"); }
+    finally { await file.close(); }
+    await rename(temporary, destination);
+    return destination;
+  } catch (failure) {
+    if (created) {
+      try { await unlink(temporary); }
+      catch (cleanupFailure) {
+        if (cleanupFailure.code !== "ENOENT") console.error(`No se pudo limpiar el respaldo temporal (${cleanupFailure.code}).`);
+      }
+    }
+    throw Object.assign(new Error(`No se pudo guardar el respaldo del inventario (${failure.code || "error de escritura"}). Verifica ADF_INVENTORY_DIR y los permisos de la carpeta. El inventario anterior se conserva.`), { code: "ADF_INVENTORY_SAVE" });
+  }
+}
+function createServer(runQuery = queryAzure, inventoryDir = process.env.ADF_INVENTORY_DIR) {
+  if (inventoryDir != null && (typeof inventoryDir !== "string" || !path.isAbsolute(inventoryDir))) {
+    throw new Error("ADF_INVENTORY_DIR debe ser una ruta absoluta a una carpeta local.");
+  }
   const token = randomBytes(32).toString("hex");
   let busy = false;
   return http.createServer(async (req, res) => {
@@ -107,7 +164,13 @@ function createServer(runQuery = queryAzure) {
     busy = true;
     try {
       let result = await runQuery(operation, params);
-      if (operation === "inventory") buildGraph(result);
+      if (operation === "inventory") {
+        buildGraph(result);
+        if (inventoryDir != null) {
+          const backupPath = await saveInventory(result, params.FactoryName, inventoryDir);
+          result = { ...result, backupPath };
+        }
+      }
       else if (operation === "history") {
         if (result.source !== params.Source) throw new Error("Fuente de historial inesperada.");
         result = fromRuns(result.runs, { factoryId: result.factoryId, source: result.source, from: result.from, to: result.to, complete: result.complete });
@@ -116,17 +179,18 @@ function createServer(runQuery = queryAzure) {
       else if (!Array.isArray(result[operation])) throw new Error("Azure devolvio una lista invalida.");
       send(200, result);
     } catch (error) {
-      console.error(`Consulta ${operation} fallida.`);
+      console.error(`Consulta ${operation} fallida (${error.code || "ADF_INVALID_RESULT"}).`);
       send(502, { error: error.message });
     } finally { busy = false; }
   });
 }
 if (require.main === module) {
   queryCommand("subscriptions");
+  queryOptions();
   const port = Number(process.env.PORT || 8765);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("PORT debe ser un entero entre 1024 y 65535.");
   const server = createServer();
   server.on("error", error => { console.error(`No se pudo iniciar el servidor (${error.code}). Verifica si el puerto esta ocupado.`); process.exitCode = 1; });
   server.listen(port, "127.0.0.1", () => console.log(`Portal ADF: http://127.0.0.1:${port}\nUsa tu sesion de Azure CLI. Solo lectura. Ctrl+C para detener.`));
 }
-module.exports = { createServer, factoryParameters, queryAzure, queryCommand };
+module.exports = { createServer, factoryParameters, queryAzure, queryCommand, queryOptions };
