@@ -3,7 +3,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { buildGraph, evaluateDeletion, traverse, objectMetrics, pipelineMetrics, idFor } = require("../graph.js");
+const { buildGraph, importInventory, evaluateDeletion, traverse, objectMetrics, pipelineMetrics, idFor } = require("../graph.js");
 function inventory(pipelines = [], others = {}) {
   const collections = { pipelines, datasets: [], linkedservices: [], integrationRuntimes: [], triggers: [], dataflows: [], ...others };
   return { schemaVersion: 1, metadata: { completeness: Object.fromEntries(Object.keys(collections).map(key => [key, true])) }, collections };
@@ -269,6 +269,36 @@ test("browser import fixtures cover a clean batch and a rejected malformed inven
   assert.deepEqual(batch.order, [pid("A"), pid("B")]);
   assert.ok(batch.results.every(result => result.status === "no-static-blockers"));
   assert.throws(() => buildGraph(read("invalid-inventory.json")), /Objeto invalido/);
+});
+
+test("imports a 30,790 KiB JSON with BOM and all 7000 objects and their dependencies", async () => {
+  const pipelines = Array.from({ length: 7000 }, (_, index) =>
+    pipeline(`P${index}`, index % 2 ? [] : [execute("Call", `P${index + 1}`)]));
+  const text = JSON.stringify(inventory(pipelines));
+  const bytes = 30790 * 1024;
+  const file = new Blob(["\uFEFF", text, " ".repeat(bytes - Buffer.byteLength(text) - 3)]);
+  assert.equal(file.size, bytes);
+  const graph = await importInventory(file);
+  const metrics = pipelineMetrics(graph);
+  assert.equal(metrics.total, 7000);
+  assert.equal(metrics.referenced, 3500);
+  assert.equal(graph.nodes.size, 10500);
+  assert.equal(graph.edges.length, 7000);
+  assert.equal(graph.issues.length, 0);
+  const result = evaluateDeletion(graph, [pid("P6999")]);
+  assert.equal(result.blocked, true);
+  assert.equal(result.results[0].blockers[0].name, "P6998");
+});
+
+test("inventory import enforces the 64 MiB boundary before reading and rejects invalid input", async () => {
+  const text = JSON.stringify(inventory());
+  const boundary = { size: 64 * 1024 * 1024, text: async () => text };
+  assert.equal((await importInventory(boundary)).nodes.size, 0);
+  await assert.rejects(importInventory({
+    size: boundary.size + 1, text: async () => { assert.fail("Oversized files must not be read"); }
+  }), /64 MiB/);
+  await assert.rejects(importInventory(new Blob(["not JSON"])), SyntaxError);
+  await assert.rejects(importInventory(new Blob(['{"schemaVersion":1,"collections":{"pipelines":[{}]}}'])), /Objeto invalido/);
 });
 
 test("malformed reference objects and activity collections cannot silently grant a clean result", () => {

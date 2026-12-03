@@ -150,6 +150,12 @@ Se puede pegar una lista de nombres (lineas, comas o punto y coma), seleccionar
 pipelines mediante casillas y exportar el reporte JSON para revision.
 Los nombres se comparan sin distinguir mayusculas/minusculas.
 
+**Importar inventario JSON** admite archivos de hasta **64 MiB** (65 536 KiB),
+sin un limite por cantidad de objetos. La importacion valida y analiza todo el
+inventario; no recorta objetos ni relaciones. Solo la vista del mapa se limita
+a 180 nodos por contexto. Un archivo invalido o mayor al limite conserva el
+inventario anterior. El historial CSV mantiene su limite independiente de 30 MB.
+
 ## Pagina de metricas de objetos
 
 Desde el explorador pulsar **Metricas de objetos**. La pagina

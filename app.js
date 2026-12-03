@@ -221,8 +221,7 @@ $("import").addEventListener("change", async event => {
   const file = event.target.files[0];
   if (!file) return;
   try {
-    if (file.size > 30 * 1024 * 1024) throw new Error("El JSON supera el limite de importacion de 30 MB.");
-    load(JSON.parse((await file.text()).replace(/^\uFEFF/, "")));
+    displayGraph(await AdfGraph.importInventory(file));
   } catch (failure) { error(`No se pudo importar; se conserva el inventario anterior. ${failure.message}`); }
   finally { event.target.value = ""; }
 });

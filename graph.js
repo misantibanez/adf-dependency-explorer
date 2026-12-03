@@ -294,7 +294,11 @@
       percentUnreferenced: rows.length ? unreferenced * 100 / rows.length : 0 };
   }
   function pipelineMetrics(graph) { return objectMetrics(graph, "pipeline"); }
-  const api = { buildGraph, traverse, evaluateDeletion, objectMetrics, pipelineMetrics, idFor };
+  async function importInventory(file) {
+    if (file.size > 64 * 1024 * 1024) throw new Error("El JSON supera el limite de importacion de 64 MiB.");
+    return buildGraph(JSON.parse((await file.text()).replace(/^\uFEFF/, "")));
+  }
+  const api = { buildGraph, importInventory, traverse, evaluateDeletion, objectMetrics, pipelineMetrics, idFor };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.AdfGraph = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
