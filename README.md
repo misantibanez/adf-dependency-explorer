@@ -89,7 +89,8 @@ node .\server.js
 
 Abrir **http://127.0.0.1:8765** (no el archivo HTML):
 
-1. Pulsar **Cargar suscripciones**.
+1. Las suscripciones y cuentas Azure CLI se consultan al abrir el portal.
+   Pulsar **Cargar suscripciones** para volver a verificar despues de `az login`.
 2. Elegir la suscripcion de la sesion de Azure CLI.
 3. Elegir el **ADF**, identificado tambien por grupo de recursos y region.
 4. Pulsar **Analizar ADF**. Al completar todas las lecturas, el grafo cambia
@@ -103,6 +104,24 @@ volver a cargar suscripciones. Solo aparecen suscripciones habilitadas de esa
 sesion y factories visibles con sus permisos. La demo permanece hasta analizar
 un ADF; seleccionar un nombre no significa que el grafo ya corresponda a el.
 Errores conservan el grafo anterior y muestran una advertencia explicita.
+
+El panel muestra el nombre y tipo de cuenta Azure CLI y su tenant. Al seleccionar
+una suscripcion, muestra la identidad asociada a esa suscripcion (puede variar
+entre tenants), no el usuario del navegador. Se consulta `az account list`;
+no se obtienen tokens ni se comprueba su vigencia hasta consultar Azure.
+La identidad solo se mantiene en memoria de la pagina, no en el JSON de respaldo
+ni en el grafo compartido con metricas.
+
+Durante la carga se muestra un indicador indeterminado con tiempo transcurrido.
+En **Analizar ADF**, el progreso informa la coleccion que el extractor esta leyendo
+y las cantidades de las colecciones ya recibidas (incluida la paginacion).
+Despues se indica validacion, respaldo si esta configurado, construccion del grafo,
+renderizado y guardado en la pestana. No es un porcentaje de tiempo estimado:
+las colecciones tienen tamanos y duraciones diferentes. El seguimiento consulta
+el servidor local sin repetir lecturas de Azure; requiere el token del portal y
+un identificador aleatorio por analisis. Un fallo del seguimiento se muestra sin
+cancelar la consulta principal. La importacion JSON y restauracion tambien muestran
+su etapa de carga; los controles de carga quedan deshabilitados hasta finalizar.
 
 El navegador llama solo al servidor local. El servidor consulta Azure via
 PowerShell o Python/Azure CLI, reutiliza el extractor seleccionado y la misma proyeccion de
@@ -236,8 +255,12 @@ definiciones crudas ni tokens) se comparte mediante `sessionStorage` de la
 pestana. Se conserva al navegar entre paginas o recargar, no en el servidor.
 Mantener la misma pestana y el mismo origen/puerto. Cerrar la pestana elimina
 normalmente esa sesion; no abrir el portal con restauracion automatica de
-sesiones en equipos compartidos. Si se supera la cuota o se bloquea el
-almacenamiento, se muestra un error: recargar/importar desde el explorador.
+sesiones en equipos compartidos. Si el grafo supera la cuota sin comprimir,
+se guarda comprimido con gzip en la misma sesion, sin enviarlo al servidor.
+La navegacion a metricas espera a que termine el guardado. Se requiere un
+navegador actualizado con Compression Streams para inventarios grandes.
+Si incluso comprimido supera la cuota o se bloquea el almacenamiento, se
+muestra un error y se descarta la copia anterior para no mostrar otro ADF.
 El modo `file:` puede restringir compartir almacenamiento entre archivos;
 para esta funcionalidad se recomienda el servidor local HTTP.
 

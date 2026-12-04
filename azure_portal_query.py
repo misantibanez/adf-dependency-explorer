@@ -9,6 +9,10 @@ from export_adf_inventory import inventory
 from pipeline_history import add_history_arguments, history
 
 
+def report_progress(kind: str, count: int | None) -> None:
+    print(f"ADF_PROGRESS:{kind}:{'start' if count is None else count}", file=sys.stderr, flush=True)
+
+
 def query(operation: str, subscription_id: str | None = None, resource_group: str | None = None,
           factory: str | None = None, source: str = "api", workspace_id: str | None = None,
           coverage_from: str | None = None, log_table: str = "ADFPipelineRun") -> dict:
@@ -23,7 +27,11 @@ def query(operation: str, subscription_id: str | None = None, resource_group: st
             if account.get("state") == "Enabled":
                 if not account.get("id") or not account.get("name"):
                     raise ValueError("Suscripcion sin identificador o nombre.")
-                rows.append({field: account.get(field) for field in ("id", "name", "tenantId")})
+                row = {field: account.get(field) for field in ("id", "name", "tenantId")}
+                user = account.get("user")
+                if isinstance(user, dict):
+                    row["user"] = {field: user[field] for field in ("name", "type") if isinstance(user.get(field), str)}
+                rows.append(row)
         if not rows:
             raise ValueError("No hay suscripciones habilitadas. Ejecutar az login --tenant <tenant-id>.")
         return {"subscriptions": rows}
@@ -39,7 +47,7 @@ def query(operation: str, subscription_id: str | None = None, resource_group: st
     if not resource_group or not factory:
         raise ValueError("ResourceGroupName y FactoryName son obligatorios.")
     if operation == "inventory":
-        return inventory(subscription_id, resource_group, factory)
+        return inventory(subscription_id, resource_group, factory, on_progress=report_progress)
     if operation == "history":
         return history(subscription_id, resource_group, factory, source, workspace_id, coverage_from, log_table)
     raise ValueError("Operacion invalida.")

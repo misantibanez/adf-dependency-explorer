@@ -23,7 +23,14 @@ try {
         if ($accounts -isnot [array]) { throw 'Respuesta de suscripciones invalida.' }
         $rows = @($accounts | Where-Object { $_.state -eq 'Enabled' } | ForEach-Object {
             if (-not $_.id -or -not $_.name) { throw 'Suscripcion sin identificador o nombre.' }
-            @{ id = $_.id; name = $_.name; tenantId = $_.tenantId }
+            $row = @{ id = $_.id; name = $_.name; tenantId = $_.tenantId }
+            if ($_.user -is [System.Collections.IDictionary]) {
+                $row.user = @{}
+                foreach ($field in @('name', 'type')) {
+                    if ($_.user[$field] -is [string]) { $row.user[$field] = $_.user[$field] }
+                }
+            }
+            $row
         })
         if (-not $rows.Count) { throw 'No hay suscripciones habilitadas en la sesion. Ejecutar az login --tenant <tenant-id>.' }
         @{ subscriptions = $rows } | ConvertTo-Json -Depth 10
@@ -45,7 +52,7 @@ try {
         & (Join-Path $PSScriptRoot 'Pipeline-History.ps1') @historyParams
     } else {
         & (Join-Path $PSScriptRoot 'Export-AdfInventory.ps1') -SubscriptionId $SubscriptionId `
-            -ResourceGroupName $ResourceGroupName -FactoryName $FactoryName -AsJson 6>$null
+            -ResourceGroupName $ResourceGroupName -FactoryName $FactoryName -AsJson -ReportProgress 6>$null
     }
 } catch {
     @{ error = $_.Exception.Message } | ConvertTo-Json -Compress

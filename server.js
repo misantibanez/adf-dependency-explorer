@@ -28,13 +28,14 @@ function queryOptions(timeoutMinutes = process.env.ADF_QUERY_TIMEOUT_MINUTES ?? 
   }
   return { windowsHide: true, timeout: minutes * 60000, maxBuffer: 64 * 1024 * 1024 };
 }
-function queryAzure(operation, params = {}, execute = execFile) {
+const inventoryCollections = ["pipelines", "datasets", "linkedservices", "integrationRuntimes", "triggers", "dataflows", "managedPrivateEndpoints"];
+function queryAzure(operation, params = {}, execute = execFile, onProgress = () => {}) {
   const { executable, args, backend } = queryCommand(operation, params);
   const options = queryOptions();
   const runtime = backend === "python" ? "Python 3.10+ (configurable con PYTHON)" : "PowerShell 7 (pwsh)";
   return new Promise((resolve, reject) => {
     const fail = (code, message) => reject(Object.assign(new Error(message), { code }));
-    execute(executable, args, options, (failure, stdout) => {
+    const child = execute(executable, args, options, (failure, stdout) => {
       if (failure?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
         fail("ADF_QUERY_SIZE", "La consulta a Azure supero el limite de salida de 64 MiB. No se cargo un inventario parcial.");
         return;
@@ -61,6 +62,20 @@ function queryAzure(operation, params = {}, execute = execFile) {
           result.error : "El backend de Azure devolvio un error sin detalle valido.");
       } else if (failure) fail("ADF_QUERY_EXECUTION", `Fallo la ejecucion de ${runtime}. No se cargo un inventario parcial.`);
       else resolve(result);
+    });
+    let pending = "";
+    child?.stderr?.on("data", chunk => {
+      pending += chunk.toString();
+      let end;
+      while ((end = pending.indexOf("\n")) !== -1) {
+        const line = pending.slice(0, end).trim();
+        pending = pending.slice(end + 1);
+        const match = /^ADF_PROGRESS:([A-Za-z]+):(start|\d{1,9})$/.exec(line);
+        if (match && inventoryCollections.includes(match[1])) {
+          onProgress({ collection: match[1], count: match[2] === "start" ? null : Number(match[2]) });
+        }
+      }
+      if (pending.length > 4096) pending = "";
     });
   });
 }
@@ -101,12 +116,14 @@ async function saveInventory(snapshot, factoryName, directory) {
     throw Object.assign(new Error(`No se pudo guardar el respaldo del inventario (${failure.code || "error de escritura"}). Verifica ADF_INVENTORY_DIR y los permisos de la carpeta. El inventario anterior se conserva.`), { code: "ADF_INVENTORY_SAVE" });
   }
 }
-function createServer(runQuery = queryAzure, inventoryDir = process.env.ADF_INVENTORY_DIR) {
+function createServer(runQuery = (operation, params, onProgress) => queryAzure(operation, params, execFile, onProgress),
+  inventoryDir = process.env.ADF_INVENTORY_DIR) {
   if (inventoryDir != null && (typeof inventoryDir !== "string" || !path.isAbsolute(inventoryDir))) {
     throw new Error("ADF_INVENTORY_DIR debe ser una ruta absoluta a una carpeta local.");
   }
   const token = randomBytes(32).toString("hex");
   let busy = false;
+  let progress = null;
   return http.createServer(async (req, res) => {
     const origin = `http://127.0.0.1:${res.socket.localPort}`;
     const send = (status, data) => {
@@ -136,6 +153,12 @@ function createServer(runQuery = queryAzure, inventoryDir = process.env.ADF_INVE
         !timingSafeEqual(Buffer.from(supplied), Buffer.from(token))) {
       send(403, { error: "Sesion del portal invalida. Recarga la pagina." }); return;
     }
+    if (url.pathname === "/api/progress") {
+      const requestId = url.searchParams.get("requestId");
+      if (!requestId || !/^[0-9a-f]{32}$/.test(requestId)) { send(400, { error: "Identificador de consulta invalido." }); return; }
+      if (progress?.requestId !== requestId) { send(404, { error: "Consulta no disponible." }); return; }
+      send(200, progress); return;
+    }
     let operation, params = {};
     try {
       if (url.pathname === "/api/subscriptions") operation = "subscriptions";
@@ -161,12 +184,26 @@ function createServer(runQuery = queryAzure, inventoryDir = process.env.ADF_INVE
       } else { send(404, { error: "Ruta no disponible." }); return; }
     } catch (error) { send(400, { error: error.message }); return; }
     if (busy) { send(409, { error: "Hay otra consulta en curso. Espera a que termine." }); return; }
+    const requestId = url.searchParams.get("requestId");
+    if (requestId !== null && (operation !== "inventory" || !/^[0-9a-f]{32}$/.test(requestId))) {
+      send(400, { error: "Identificador de consulta invalido." }); return;
+    }
     busy = true;
+    progress = operation === "inventory" && requestId ?
+      { requestId, phase: "query", collection: null, counts: {} } : null;
     try {
-      let result = await runQuery(operation, params);
+      let result = await runQuery(operation, params, update => {
+        if (!progress || !inventoryCollections.includes(update.collection) ||
+            (update.count !== null && (!Number.isSafeInteger(update.count) || update.count < 0))) return;
+        progress.phase = "collection";
+        progress.collection = update.collection;
+        if (update.count !== null) progress.counts[update.collection] = update.count;
+      });
       if (operation === "inventory") {
+        if (progress) progress.phase = "validating";
         buildGraph(result);
         if (inventoryDir != null) {
+          if (progress) progress.phase = "backup";
           const backupPath = await saveInventory(result, params.FactoryName, inventoryDir);
           result = { ...result, backupPath };
         }
@@ -177,8 +214,10 @@ function createServer(runQuery = queryAzure, inventoryDir = process.env.ADF_INVE
         validateHistory(result, url.searchParams.get("factoryId"));
       }
       else if (!Array.isArray(result[operation])) throw new Error("Azure devolvio una lista invalida.");
+      if (progress) progress.phase = "complete";
       send(200, result);
     } catch (error) {
+      if (progress) progress.phase = "failed";
       console.error(`Consulta ${operation} fallida (${error.code || "ADF_INVALID_RESULT"}).`);
       send(502, { error: error.message });
     } finally { busy = false; }

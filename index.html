@@ -14,12 +14,18 @@
 <body>
   <header>
     <div class="brand"><span class="logo">ADF</span><div><h1>Explorador de dependencias</h1><p>Entiende las relaciones antes de cambiar tu factory</p></div></div>
-    <div class="actions"><a class="button" href="metrics.html">Metricas de objetos</a><button id="demo">Ver demo</button><label class="button primary" for="import">Importar inventario JSON</label><input id="import" type="file" accept=".json,application/json" hidden></div>
+    <div class="actions"><a id="metrics-link" class="button" href="metrics.html">Metricas de objetos</a><button id="demo">Ver demo</button><label class="button primary" for="import">Importar inventario JSON</label><input id="import" type="file" accept=".json,application/json" hidden></div>
   </header>
   <div id="error" role="alert" hidden></div>
+  <section id="loading" class="panel loading-panel" aria-label="Progreso de carga" hidden>
+    <div class="panel-heading"><strong id="loading-stage" role="status"></strong><span id="loading-time"></span></div>
+    <progress id="loading-bar" aria-label="Operacion en curso"></progress>
+    <p id="loading-detail"></p>
+  </section>
   <section class="panel azure-panel">
     <div class="panel-heading"><div><span class="eyebrow">DATOS REALES / AZURE CLI / SOLO LECTURA</span><h2>Seleccionar Azure Data Factory</h2></div><button id="azure-connect">Cargar suscripciones</button></div>
     <p id="azure-status" role="status">Para conectar a Azure, inicia node server.js y abre http://127.0.0.1:8765. Ejecuta az login antes de conectar.</p>
+    <p id="azure-identity" class="identity" role="status">Cuenta Azure CLI sin verificar. Carga las suscripciones para consultar la sesion del servidor.</p>
     <div class="azure-selectors"><div><label for="azure-subscription">Suscripcion</label><select id="azure-subscription" disabled><option value="">Selecciona una suscripcion</option></select></div><div><label for="azure-factory">Azure Data Factory / grupo de recursos</label><select id="azure-factory" disabled><option value="">Selecciona un ADF</option></select></div><button id="azure-analyze" class="primary" disabled>Analizar ADF</button></div>
     <p class="hint">La seleccion no cambia el grafo hasta completar el analisis. Los permisos y el tenant corresponden a la sesion de az login en este equipo.</p>
   </section>

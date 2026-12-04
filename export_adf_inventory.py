@@ -83,12 +83,15 @@ def hosts(values) -> list[str]:
 
 
 def inventory(subscription_id: str, resource_group: str, factory: str, *,
-              read_collection: Callable[[str, str], list] | None = None) -> dict:
+              read_collection: Callable[[str, str], list] | None = None,
+              on_progress: Callable[[str, int | None], None] | None = None) -> dict:
     read_collection = read_collection or collection
     base = factory_base(subscription_id, resource_group, factory)
     started = timestamp()
     collections = {}
     for kind in COLLECTIONS:
+        if on_progress:
+            on_progress(kind, None)
         clean_rows = []
         for raw in read_collection(f"{base}/{kind}?api-version={API_VERSION}", base):
             row = valid_row(raw, kind)
@@ -108,7 +111,11 @@ def inventory(subscription_id: str, resource_group: str, factory: str, *,
                     properties.setdefault("typeProperties", {})["resourceId"] = rid
             clean_rows.append({"name": row["name"], "properties": properties})
         collections[kind] = clean_rows
+        if on_progress:
+            on_progress(kind, len(clean_rows))
     endpoints = []
+    if on_progress:
+        on_progress("managedPrivateEndpoints", None)
     for network in read_collection(f"{base}/managedVirtualNetworks?api-version={API_VERSION}", base):
         if (not isinstance(network, dict) or not isinstance(network.get("name"), str)
                 or not re.fullmatch(r"[_A-Za-z0-9][-_\w]{0,126}", network["name"])):
@@ -131,6 +138,8 @@ def inventory(subscription_id: str, resource_group: str, factory: str, *,
                 properties["connectionState"] = {"status": state["status"]}
             endpoints.append({"name": f"{network['name']}/{row['name']}", "properties": properties})
     collections["managedPrivateEndpoints"] = endpoints
+    if on_progress:
+        on_progress("managedPrivateEndpoints", len(endpoints))
     return {
         "schemaVersion": 1,
         "metadata": {

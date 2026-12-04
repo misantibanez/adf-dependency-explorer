@@ -6,6 +6,7 @@ const path = require("node:path");
 const http = require("node:http");
 const os = require("node:os");
 const { execFile } = require("node:child_process");
+const { EventEmitter } = require("node:events");
 const { createServer, factoryParameters, queryCommand, queryAzure, queryOptions } = require("../server.js");
 const subscriptionId = "11111111-1111-1111-1111-111111111111";
 const factoryId = `/subscriptions/${subscriptionId}/resourceGroups/rg-test/providers/Microsoft.DataFactory/factories/adf-test`;
@@ -90,6 +91,22 @@ test("Azure query classifies a real process timeout without returning partial JS
     execFile(process.execPath, ["-e", 'process.stdout.write("{}"); setTimeout(() => {}, 10000);'],
       { ...options, timeout: 50 }, done)), error => error.code === "ADF_QUERY_TIMEOUT");
 });
+test("Azure query streams only allowlisted collection progress across stderr chunks", async () => {
+  const updates = [];
+  const result = await queryAzure("inventory", {}, (_executable, _args, _options, done) => {
+    const stderr = new EventEmitter();
+    queueMicrotask(() => {
+      stderr.emit("data", Buffer.from("DO_NOT_FORWARD\nADF_PROGRESS:pipe"));
+      stderr.emit("data", Buffer.from("lines:start\r\nADF_PROGRESS:pipelines:2758\nADF_PROGRESS:secret:1\n"));
+      stderr.emit("data", Buffer.from("ADF_PROGRESS:datasets:-1\nADF_PROGRESS:datasets:0\n"));
+      done(null, JSON.stringify(snapshot));
+    });
+    return { stderr };
+  }, update => updates.push(update));
+  assert.deepEqual(result, snapshot);
+  assert.deepEqual(updates, [{ collection: "pipelines", count: null }, { collection: "pipelines", count: 2758 },
+    { collection: "datasets", count: 0 }]);
+});
 
 async function inProcessPortal(query, inventoryDir = null) {
   const server = createServer(query, inventoryDir);
@@ -104,6 +121,51 @@ async function inProcessPortal(query, inventoryDir = null) {
   headers["x-adf-token"] = (await get("/api/session")).data.token;
   return get;
 }
+test("inventory progress stays query-scoped, available while busy, and records completion and failure", async () => {
+  let finish, started, fail = false, calls = 0;
+  const get = await inProcessPortal((_operation, _params, onProgress) => {
+    calls++;
+    onProgress({ collection: "pipelines", count: null });
+    onProgress({ collection: "pipelines", count: 2758 });
+    onProgress({ collection: "datasets", count: null });
+    started();
+    return new Promise((resolve, reject) => {
+      finish = () => fail ? reject(new Error("Extraction failed")) : resolve(snapshot);
+    });
+  });
+  const id = "a".repeat(32), other = "b".repeat(32);
+  assert.equal((await get("/api/progress")).status, 400);
+  assert.equal((await get(`/api/progress?requestId=${id}`)).status, 404);
+  assert.equal((await get(`/api/inventory?factoryId=${encodeURIComponent(factoryId)}&requestId=bad`)).status, 400);
+  for (const failed of [false, true]) {
+    fail = failed;
+    const begun = new Promise(resolve => { started = resolve; });
+    const request = get(`/api/inventory?factoryId=${encodeURIComponent(factoryId)}&requestId=${id}`);
+    await begun;
+    const active = await get(`/api/progress?requestId=${id}`);
+    assert.equal(active.status, 200);
+    assert.equal(active.data.phase, "collection");
+    assert.equal(active.data.collection, "datasets");
+    assert.deepEqual(active.data.counts, { pipelines: 2758 });
+    assert.equal((await get(`/api/progress?requestId=${other}`)).status, 404);
+    assert.equal((await get("/api/subscriptions")).status, 409);
+    finish();
+    assert.equal((await request).status, failed ? 502 : 200);
+    assert.equal((await get(`/api/progress?requestId=${id}`)).data.phase, failed ? "failed" : "complete");
+  }
+  assert.equal(calls, 2);
+});
+test("progress endpoint requires the same portal authorization as inventory reads", async () => {
+  const server = createServer(async () => snapshot, null);
+  const request = headers => new Promise(resolve => {
+    server.emit("request", { method: "GET", url: `/api/progress?requestId=${"a".repeat(32)}`, headers }, {
+      socket: { localPort: 8765 }, writeHead(status) { this.status = status; },
+      end() { resolve(this.status); }
+    });
+  });
+  assert.equal(await request({ host: "127.0.0.1:8765", "x-adf-client": "portal" }), 403);
+  assert.equal(await request({ host: "foreign.invalid", "x-adf-client": "portal" }), 403);
+});
 
 test("inventory backup saves a complete reusable JSON before success without duplicate Azure queries", async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "adf-inventory-backup-"));

@@ -146,6 +146,25 @@ print(json.dumps({"name": "Per\\u00fa \\u65e5\\u672c"}, ensure_ascii=False))
 
 
 class InventoryTests(unittest.TestCase):
+    def test_inventory_reports_collection_starts_and_counts_without_contaminating_json(self):
+        events = []
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            snapshot = export.inventory(*PARAMS, read_collection=self.mock_collection,
+                                        on_progress=lambda kind, count: events.append((kind, count)))
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual([kind for kind, count in events if count is None],
+                         [*export.COLLECTIONS, "managedPrivateEndpoints"])
+        self.assertEqual(dict((kind, count) for kind, count in events if count is not None),
+                         {kind: len(rows) for kind, rows in snapshot["collections"].items()})
+        with patch("export_adf_inventory.collection", side_effect=self.mock_collection), \
+                contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            azure_portal_query.query("inventory", *PARAMS)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("ADF_PROGRESS:pipelines:start\nADF_PROGRESS:pipelines:2\n", errors.getvalue())
+        self.assertIn("ADF_PROGRESS:managedPrivateEndpoints:2\n", errors.getvalue())
+        self.assertNotIn("DO_NOT_EXPORT", errors.getvalue())
+
     def mock_collection(self, url, scope):
         if "/pipelines?" in url:
             return [{"name": "A", "properties": {"activities": [
@@ -438,11 +457,15 @@ require('./server.js').queryAzure('subscriptions')
     def test_worker_projects_accounts_and_factories(self):
         with patch("azure_portal_query.azure_json", return_value=[
             {"id": SUBSCRIPTION, "name": "Test", "state": "Enabled", "tenantId": WORKSPACE,
-             "user": {"name": "DO_NOT_EXPORT"}},
+             "user": {"name": "test@example.invalid", "type": "user", "accessToken": "DO_NOT_EXPORT"}},
+            {"id": WORKSPACE, "name": "Other", "state": "Enabled", "tenantId": SUBSCRIPTION,
+             "user": {"name": "app-id", "type": "servicePrincipal", "password": "DO_NOT_EXPORT"}},
             {"state": "Disabled"},
         ]):
             result = azure_portal_query.query("subscriptions")
-            self.assertEqual(len(result["subscriptions"]), 1)
+            self.assertEqual(len(result["subscriptions"]), 2)
+            self.assertEqual(result["subscriptions"][0]["user"], {"name": "test@example.invalid", "type": "user"})
+            self.assertEqual(result["subscriptions"][1]["user"], {"name": "app-id", "type": "servicePrincipal"})
             self.assertNotIn("DO_NOT_EXPORT", json.dumps(result))
         with patch("azure_portal_query.collection", return_value=[
             {"id": adf_api.factory_id(*PARAMS), "name": "adf-test", "location": "eastus", "identity": "DO_NOT_EXPORT"}
@@ -457,7 +480,7 @@ require('./server.js').queryAzure('subscriptions')
     def test_worker_routes_inventory_and_history(self):
         with patch("azure_portal_query.inventory", return_value={"schemaVersion": 1}) as inventory:
             self.assertEqual(azure_portal_query.query("inventory", *PARAMS), {"schemaVersion": 1})
-            inventory.assert_called_once_with(*PARAMS)
+            inventory.assert_called_once_with(*PARAMS, on_progress=azure_portal_query.report_progress)
         with patch("azure_portal_query.history", return_value={"runs": []}) as history:
             azure_portal_query.query("history", *PARAMS, "loganalytics", WORKSPACE, "2024-01-01T00:00:00Z",
                                      "AzureDiagnostics")

@@ -6,7 +6,38 @@ const names = { pipeline: "Pipeline", activity: "Actividad", dataset: "Dataset",
 const colors = { pipeline: "#77b9ff", activity: "#b199ef", dataset: "#56d3bb",
   linkedService: "#f0ba72", integrationRuntime: "#e988ac", trigger: "#f1dc7e", dataflow: "#65c7ed", managedPrivateEndpoint: "#a9d77b" };
 let graph, focused, report, zoom = 1;
+let pendingGraphSave = Promise.resolve();
+let azureToken, azureBusy = false, loadingBusy = false, loadingTimer;
+const localServer = location.protocol === "http:" && location.hostname === "127.0.0.1";
+const subscriptions = new Map();
+const collectionNames = { pipelines: "Pipelines", datasets: "Datasets", linkedservices: "Linked services",
+  integrationRuntimes: "Integration runtimes", triggers: "Triggers", dataflows: "Data flows",
+  managedPrivateEndpoints: "Managed private endpoints" };
 const selected = new Set();
+function loadingStage(message, detail = "") {
+  $("loading-stage").textContent = message;
+  $("loading-detail").textContent = detail;
+}
+function startLoading(message) {
+  loadingBusy = true;
+  $("loading").hidden = false; $("loading-bar").hidden = false;
+  document.querySelector(".azure-panel").setAttribute("aria-busy", "true");
+  loadingStage(message);
+  const started = Date.now();
+  const elapsed = () => { $("loading-time").textContent = `${Math.floor((Date.now() - started) / 1000)} s transcurridos`; };
+  elapsed(); loadingTimer = setInterval(elapsed, 1000);
+  azureControls();
+}
+function finishLoading() {
+  clearInterval(loadingTimer);
+  loadingBusy = false; $("loading-bar").hidden = true;
+  document.querySelector(".azure-panel").setAttribute("aria-busy", "false");
+  azureControls();
+}
+async function paintStage(message, detail) {
+  loadingStage(message, detail);
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
 function element(tag, text, className) {
   const el = document.createElement(tag);
   if (text !== undefined) el.textContent = text;
@@ -24,10 +55,13 @@ function linkNode(id, text) {
   button.addEventListener("click", () => focus(id));
   return button;
 }
-function load(snapshot) {
-  displayGraph(AdfGraph.buildGraph(snapshot));
+async function load(snapshot) {
+  await paintStage("Analizando referencias y construyendo el grafo...");
+  return displayGraph(AdfGraph.buildGraph(snapshot));
 }
-function displayGraph(next) {
+async function displayGraph(next) {
+  await paintStage("Preparando objetos, relaciones y advertencias...",
+    `${next.nodes.size} nodos / ${next.edges.length} relaciones / ${next.issues.length} advertencias`);
   graph = next;
   selected.clear();
   $("search").value = ""; $("type").value = ""; $("batch").value = "";
@@ -54,8 +88,11 @@ function displayGraph(next) {
   }
   $("warnings").replaceChildren(graph.issues.length ? list : element("p", "Sin advertencias detectadas. Persisten los limites del analisis estatico."));
   error(""); renderObjects(); renderGraph(); renderReport();
-  try { AdfSession.save(graph); }
-  catch (failure) { error(failure.message); }
+  await paintStage("Guardando el inventario para la pagina de metricas...",
+    "Se comprimira en la misma pestana si supera la cuota sin comprimir.");
+  pendingGraphSave = pendingGraphSave.then(() => AdfSession.save(next))
+    .catch(failure => { error(failure.message); });
+  return pendingGraphSave;
 }
 function focus(id) {
   focused = id; zoom = 1;
@@ -208,7 +245,13 @@ $("zoom-in").addEventListener("click", () => { zoom = Math.min(2, zoom + .2); re
 $("zoom-out").addEventListener("click", () => { zoom = Math.max(.4, zoom - .2); renderGraph(); });
 $("reset-zoom").addEventListener("click", () => { zoom = 1; renderGraph(); });
 $("clear").addEventListener("click", () => { selected.clear(); error(""); renderObjects(); renderReport(); });
-$("demo").addEventListener("click", () => load(AdfDemo));
+$("demo").addEventListener("click", async () => {
+  if (loadingBusy) return;
+  startLoading("Cargando demo...");
+  try { await load(AdfDemo); loadingStage("Demo cargada."); }
+  catch (failure) { error(failure.message); loadingStage("No se pudo cargar la demo."); }
+  finally { finishLoading(); }
+});
 $("add-batch").addEventListener("click", () => {
   const inputs = $("batch").value.split(/[\r\n,;]+/).map(name => name.trim()).filter(Boolean);
   if (!inputs.length) { error("Ingresa al menos un nombre de pipeline."); return; }
@@ -220,10 +263,16 @@ $("add-batch").addEventListener("click", () => {
 $("import").addEventListener("change", async event => {
   const file = event.target.files[0];
   if (!file) return;
+  if (loadingBusy) { event.target.value = ""; return; }
+  startLoading("Leyendo y validando el inventario JSON...");
   try {
-    displayGraph(await AdfGraph.importInventory(file));
-  } catch (failure) { error(`No se pudo importar; se conserva el inventario anterior. ${failure.message}`); }
-  finally { event.target.value = ""; }
+    await displayGraph(await AdfGraph.importInventory(file));
+    loadingStage("Inventario importado.", `${graph.nodes.size} nodos / ${graph.edges.length} relaciones`);
+  } catch (failure) {
+    error(`No se pudo importar; se conserva el inventario anterior. ${failure.message}`);
+    loadingStage("No se pudo importar el inventario.");
+  }
+  finally { event.target.value = ""; finishLoading(); }
 });
 $("export").addEventListener("click", () => {
   if (!report) return;
@@ -232,36 +281,51 @@ $("export").addEventListener("click", () => {
   const anchor = element("a"); anchor.href = url; anchor.download = "adf-reporte-impacto.json";
   document.body.append(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
-try {
-  const saved = AdfSession.read();
-  if (saved) displayGraph(saved); else load(AdfDemo);
-  const query = new URLSearchParams(location.search);
-  const objectName = query.get("objectName") || query.get("pipeline");
-  const objectType = query.get("objectName") ? query.get("objectType") : "pipeline";
-  if (objectName) {
-    if (!["pipeline", "dataset", "dataflow", "managedPrivateEndpoint"].includes(objectType)) error("El tipo de objeto solicitado no es valido.");
-    else {
-      const id = AdfGraph.idFor(objectType, objectName);
-      if (!graph.nodes.has(id) || graph.nodes.get(id).missing) error("El objeto solicitado no existe en el inventario cargado.");
+async function restoreInventory() {
+  startLoading("Restaurando el inventario de la pestana...");
+  try {
+    const saved = await AdfSession.read();
+    if (saved) await displayGraph(saved); else await load(AdfDemo);
+    const query = new URLSearchParams(location.search);
+    const objectName = query.get("objectName") || query.get("pipeline");
+    const objectType = query.get("objectName") ? query.get("objectType") : "pipeline";
+    if (objectName) {
+      if (!["pipeline", "dataset", "dataflow", "managedPrivateEndpoint"].includes(objectType)) error("El tipo de objeto solicitado no es valido.");
       else {
-        focus(id);
-        if (objectType === "pipeline") selected.add(id);
-        renderObjects(); renderReport();
+        const id = AdfGraph.idFor(objectType, objectName);
+        if (!graph.nodes.has(id) || graph.nodes.get(id).missing) error("El objeto solicitado no existe en el inventario cargado.");
+        else {
+          focus(id);
+          if (objectType === "pipeline") selected.add(id);
+          renderObjects(); renderReport();
+        }
       }
     }
-  }
-} catch (failure) {
-  load(AdfDemo);
-  error(`No se pudo restaurar el inventario de la pestana. Se muestra la DEMO. ${failure.message}`);
+    loadingStage("Inventario listo.", `${graph.nodes.size} nodos / ${graph.edges.length} relaciones`);
+  } catch (failure) {
+    await load(AdfDemo);
+    error(`No se pudo restaurar el inventario de la pestana. Se muestra la DEMO. ${failure.message}`);
+    loadingStage("No se pudo restaurar el inventario. Se muestra la DEMO.");
+  } finally { finishLoading(); }
 }
+const inventoryReady = restoreInventory();
+$("metrics-link").addEventListener("click", async event => {
+  event.preventDefault();
+  if (loadingBusy) return;
+  const href = event.currentTarget.href;
+  await inventoryReady;
+  await pendingGraphSave;
+  location.assign(href);
+});
 
-let azureToken, azureBusy = false;
-const localServer = location.protocol === "http:" && location.hostname === "127.0.0.1";
 function azureControls() {
-  $("azure-connect").disabled = !localServer || azureBusy;
-  $("azure-subscription").disabled = azureBusy || $("azure-subscription").options.length < 2;
-  $("azure-factory").disabled = azureBusy || $("azure-factory").options.length < 2;
-  $("azure-analyze").disabled = azureBusy || !$("azure-factory").value;
+  const busy = azureBusy || loadingBusy;
+  $("azure-connect").disabled = !localServer || busy;
+  $("azure-subscription").disabled = busy || $("azure-subscription").options.length < 2;
+  $("azure-factory").disabled = busy || $("azure-factory").options.length < 2;
+  $("azure-analyze").disabled = busy || !$("azure-factory").value;
+  $("import").disabled = busy; $("demo").disabled = busy;
+  $("metrics-link").setAttribute("aria-disabled", String(busy));
 }
 async function azureRequest(route) {
   const headers = { "X-Adf-Client": "portal" };
@@ -275,14 +339,43 @@ async function azureRequest(route) {
   return data;
 }
 async function azureAction(message, action) {
-  if (azureBusy) return;
-  azureBusy = true; azureControls(); error("");
+  if (azureBusy || loadingBusy) return;
+  azureBusy = true; startLoading(message); error("");
   $("azure-status").textContent = message;
-  try { await action(); }
+  try { await action(); loadingStage("Consulta completada.", $("azure-status").textContent); }
   catch (failure) {
     $("azure-status").textContent = "La consulta no se completo. El grafo anterior se conserva.";
     error(`Azure: ${failure.message}`);
-  } finally { azureBusy = false; azureControls(); }
+    loadingStage("La consulta fallo.", failure.message);
+  } finally { azureBusy = false; finishLoading(); }
+}
+function showIdentity(subscription) {
+  const accounts = subscription ? [subscription] : [...subscriptions.values()];
+  const users = [...new Set(accounts.map(account => account.user?.name ?
+    `${account.user.name}${account.user.type ? ` (${account.user.type})` : ""}` : "Usuario no informado por Azure CLI"))];
+  const tenants = [...new Set(accounts.map(account => account.tenantId || "Tenant no informado"))];
+  $("azure-identity").textContent = `Cuenta${users.length === 1 ? "" : "s"} Azure CLI: ${users.join(", ")} | Tenant: ${tenants.join(", ")}${subscription ? ` | Suscripcion: ${subscription.name}` : " | Selecciona una suscripcion para ver su identidad."}`;
+}
+function trackInventory(requestId) {
+  let stopped = false, timer;
+  const poll = async () => {
+    try {
+      const progress = await azureRequest(`/api/progress?requestId=${requestId}`);
+      if (stopped) return;
+      const counts = Object.entries(progress.counts).map(([kind, count]) => `${collectionNames[kind]}: ${count}`).join(" | ");
+      const stages = { query: "Iniciando lectura de Azure...", collection: `Leyendo ${collectionNames[progress.collection]}...`,
+        validating: "Validando el inventario en el servidor...", backup: "Guardando respaldo JSON...",
+        complete: "Recibiendo inventario completo...", failed: "La extraccion fallo." };
+      loadingStage(stages[progress.phase], `${Object.keys(progress.counts).length} de 7 colecciones recibidas. ${counts}`);
+    } catch (failure) {
+      if (!stopped) {
+        console.error("No se pudo consultar el progreso del inventario.", failure);
+        loadingStage("Esperando inventario de Azure...", `No se pudo consultar el progreso: ${failure.message} La consulta principal sigue en curso.`);
+      }
+    } finally { if (!stopped) timer = setTimeout(poll, 1000); }
+  };
+  timer = setTimeout(poll, 1000);
+  return () => { stopped = true; clearTimeout(timer); };
 }
 function resetAzureSelect(id, placeholder) {
   const option = element("option", placeholder); option.value = "";
@@ -291,18 +384,30 @@ function resetAzureSelect(id, placeholder) {
 $("azure-connect").addEventListener("click", () => azureAction("Consultando suscripciones de tu sesion de Azure CLI...", async () => {
   resetAzureSelect("azure-subscription", "Selecciona una suscripcion");
   resetAzureSelect("azure-factory", "Selecciona un ADF");
-  azureToken = (await azureRequest("/api/session")).token;
-  const data = await azureRequest("/api/subscriptions");
+  subscriptions.clear();
+  $("azure-identity").textContent = "Verificando cuentas de Azure CLI...";
+  let data;
+  try {
+    azureToken = (await azureRequest("/api/session")).token;
+    data = await azureRequest("/api/subscriptions");
+  }
+  catch (failure) {
+    $("azure-identity").textContent = "No se pudo verificar la sesion de Azure CLI. Revisa az login y vuelve a cargar suscripciones.";
+    throw failure;
+  }
   for (const sub of data.subscriptions) {
+    subscriptions.set(sub.id, sub);
     const option = element("option", `${sub.name} / ${sub.id}`); option.value = sub.id;
     $("azure-subscription").append(option);
   }
+  showIdentity();
   $("azure-status").textContent = `${data.subscriptions.length} suscripciones disponibles. Selecciona la suscripcion donde esta tu ADF.`;
 }));
 $("azure-subscription").addEventListener("change", () => {
   resetAzureSelect("azure-factory", "Selecciona un ADF"); azureControls();
   const id = $("azure-subscription").value;
-  if (!id) return;
+  if (!id) { showIdentity(); return; }
+  showIdentity(subscriptions.get(id));
   azureAction("Buscando Azure Data Factories en la suscripcion seleccionada...", async () => {
     const data = await azureRequest(`/api/factories?subscriptionId=${encodeURIComponent(id)}`);
     for (const factory of data.factories) {
@@ -321,8 +426,13 @@ $("azure-analyze").addEventListener("click", () => {
   if (!id) return;
   const chosen = $("azure-factory").selectedOptions[0].textContent;
   azureAction(`Leyendo pipelines, datasets, servicios, runtimes, triggers y data flows de ${chosen}. Puede tardar varios minutos...`, async () => {
-    const snapshot = await azureRequest(`/api/inventory?factoryId=${encodeURIComponent(id)}`);
-    load(snapshot);
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const requestId = [...bytes].map(value => value.toString(16).padStart(2, "0")).join("");
+    const stopTracking = trackInventory(requestId);
+    let snapshot;
+    try { snapshot = await azureRequest(`/api/inventory?factoryId=${encodeURIComponent(id)}&requestId=${requestId}`); }
+    finally { stopTracking(); }
+    await load(snapshot);
     const backup = snapshot.backupPath ? `Respaldo guardado: ${snapshot.backupPath}.` :
       "Respaldo automatico no configurado; define ADF_INVENTORY_DIR antes de iniciar el servidor para guardar el JSON.";
     $("azure-status").textContent = `Datos reales cargados: ${snapshot.metadata.factoryName}. Extraido: ${snapshot.metadata.exportedAt}. ${backup} Pulsa Analizar ADF para actualizar.`;
@@ -330,3 +440,4 @@ $("azure-analyze").addEventListener("click", () => {
 });
 if (localServer) $("azure-status").textContent = "Ejecuta az login en la terminal y pulsa Cargar suscripciones. No se solicitan ni guardan credenciales en el portal.";
 azureControls();
+if (localServer) inventoryReady.then(() => $("azure-connect").click());

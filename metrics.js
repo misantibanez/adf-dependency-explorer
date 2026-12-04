@@ -81,34 +81,37 @@ function renderMetrics() {
   $("copy-candidates").disabled = metrics.unreferenced === 0;
   renderRows();
 }
-try {
-  graph = AdfSession.read();
-  if (graph) {
-    $("factory").textContent = graph.metadata.factoryName || "Factory sin nombre";
-    $("source").textContent = `${graph.metadata.source || "Inventario importado"} | Extraido: ${graph.metadata.exportedAt || "fecha desconocida"}`;
-    $("warnings-title").textContent = `Advertencias del inventario (${graph.issues.length})`;
-    for (const issue of graph.issues) $("warnings").append(element("li", `${issue.source ? graph.nodes.get(issue.source)?.name + ": " : ""}${issue.message}`));
-    try {
-      history = AdfSession.readHistory(graph);
-      if (history) {
-        AdfHistory.validate(history, AdfHistory.factoryId(graph));
-        if (history.thresholdMonths !== undefined) {
-          AdfHistory.cutoff(history.thresholdMonths, new Date());
-          $("history-months").value = String(history.thresholdMonths);
+async function restoreInventory() {
+  try {
+    graph = await AdfSession.read();
+    if (graph) {
+      $("factory").textContent = graph.metadata.factoryName || "Factory sin nombre";
+      $("source").textContent = `${graph.metadata.source || "Inventario importado"} | Extraido: ${graph.metadata.exportedAt || "fecha desconocida"}`;
+      $("warnings-title").textContent = `Advertencias del inventario (${graph.issues.length})`;
+      for (const issue of graph.issues) $("warnings").append(element("li", `${issue.source ? graph.nodes.get(issue.source)?.name + ": " : ""}${issue.message}`));
+      try {
+        history = AdfSession.readHistory(graph);
+        if (history) {
+          AdfHistory.validate(history, AdfHistory.factoryId(graph));
+          if (history.thresholdMonths !== undefined) {
+            AdfHistory.cutoff(history.thresholdMonths, new Date());
+            $("history-months").value = String(history.thresholdMonths);
+          }
+          $("history-source").value = history.source;
+          historySummary();
         }
-        $("history-source").value = history.source;
-        historySummary();
+      } catch (failure) {
+        history = null;
+        showError(`Historial compartido invalido: ${failure.message} Carga nuevamente el historial.`);
       }
-    } catch (failure) {
-      history = null;
-      showError(`Historial compartido invalido: ${failure.message} Carga nuevamente el historial.`);
+      renderMetrics();
     }
-    renderMetrics();
+  } catch (failure) {
+    $("error").hidden = false;
+    $("error").textContent = `No se pudieron cargar las metricas. Vuelve al explorador y carga el inventario. ${failure.message}`;
   }
-} catch (failure) {
-  $("error").hidden = false;
-  $("error").textContent = `No se pudieron cargar las metricas. Vuelve al explorador y carga el inventario. ${failure.message}`;
 }
+restoreInventory();
 $("metrics-search").addEventListener("input", renderRows);
 $("metrics-filter").addEventListener("change", renderRows);
 $("metrics-type").addEventListener("change", () => {

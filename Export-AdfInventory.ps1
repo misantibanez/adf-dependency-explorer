@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ResourceGroupName,
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$FactoryName,
     [string]$OutputPath = (Join-Path $PSScriptRoot 'adf-inventory.json'),
-    [switch]$AsJson
+    [switch]$AsJson,
+    [switch]$ReportProgress
 )
 $ErrorActionPreference = 'Stop'
 
@@ -82,6 +83,7 @@ $inventory = [ordered]@{}
 $completeness = [ordered]@{}
 $startedAt = [DateTime]::UtcNow.ToString('o')
 foreach ($key in $endpoints.Keys) {
+    if ($ReportProgress) { [Console]::Error.WriteLine("ADF_PROGRESS:${key}:start") }
     Write-Host "Leyendo $key..."
     $url = "$factoryBase/$($endpoints[$key])?api-version=2018-06-01"
     $rows = Get-AdfCollection -Url $url -FactoryBase $factoryBase
@@ -114,8 +116,10 @@ foreach ($key in $endpoints.Keys) {
     }
     $inventory[$key] = $cleanRows.ToArray()
     $completeness[$key] = $true
+    if ($ReportProgress) { [Console]::Error.WriteLine("ADF_PROGRESS:${key}:$($cleanRows.Count)") }
 }
 $privateEndpoints = [System.Collections.Generic.List[object]]::new()
+if ($ReportProgress) { [Console]::Error.WriteLine('ADF_PROGRESS:managedPrivateEndpoints:start') }
 Write-Host 'Leyendo managedVirtualNetworks y managedPrivateEndpoints...'
 $networks = Get-AdfCollection -Url "$factoryBase/managedVirtualNetworks?api-version=2018-06-01" -FactoryBase $factoryBase
 foreach ($network in $networks) {
@@ -144,6 +148,7 @@ foreach ($network in $networks) {
 }
 $inventory.managedPrivateEndpoints = $privateEndpoints.ToArray()
 $completeness.managedPrivateEndpoints = $true
+if ($ReportProgress) { [Console]::Error.WriteLine("ADF_PROGRESS:managedPrivateEndpoints:$($privateEndpoints.Count)") }
 $snapshot = [ordered]@{
     schemaVersion = 1
     metadata = [ordered]@{

@@ -16,7 +16,7 @@ function Assert($Condition, [string]$Message) {
 function az {
     if ($args[0] -eq 'account') {
         $global:LASTEXITCODE = 0
-        return '[{"id":"11111111-1111-1111-1111-111111111111","name":"Subscription_Test","state":"Enabled","tenantId":"22222222-2222-2222-2222-222222222222","user":{"name":"DO_NOT_EXPORT"}}]'
+        return '[{"id":"11111111-1111-1111-1111-111111111111","name":"Subscription_Test","state":"Enabled","tenantId":"22222222-2222-2222-2222-222222222222","user":{"name":"test@example.invalid","type":"user","accessToken":"DO_NOT_EXPORT"}}]'
     }
     $methodIndex = [array]::IndexOf($args, '--method')
     $urlIndex = [array]::IndexOf($args, '--url')
@@ -133,10 +133,20 @@ try {
     $worker = Join-Path (Split-Path $PSScriptRoot -Parent) 'Azure-PortalQuery.ps1'
     $accounts = (& $worker -Operation subscriptions) | ConvertFrom-Json -AsHashtable
     Assert ($accounts.subscriptions.Count -eq 1) 'Worker subscriptions listed.'
-    Assert (-not (($accounts | ConvertTo-Json -Depth 10).Contains('DO_NOT_EXPORT'))) 'Account user metadata not returned.'
+    Assert ($accounts.subscriptions[0].user.name -eq 'test@example.invalid' -and $accounts.subscriptions[0].user.type -eq 'user') 'CLI identity is projected.'
+    Assert (-not (($accounts | ConvertTo-Json -Depth 10).Contains('DO_NOT_EXPORT'))) 'Only identity name and type are returned, never tokens.'
     $factories = (& $worker -Operation factories -SubscriptionId '11111111-1111-1111-1111-111111111111') | ConvertFrom-Json -AsHashtable
     Assert ($factories.factories.Count -eq 1) 'Worker lists paginated factories.'
-    $inMemory = (& $worker -Operation inventory -SubscriptionId '11111111-1111-1111-1111-111111111111' -ResourceGroupName 'rg-test' -FactoryName 'adf-test') | ConvertFrom-Json -AsHashtable
+    $previousError = [Console]::Error
+    $progressOutput = [IO.StringWriter]::new()
+    try {
+        [Console]::SetError($progressOutput)
+        $inMemory = (& $worker -Operation inventory -SubscriptionId '11111111-1111-1111-1111-111111111111' -ResourceGroupName 'rg-test' -FactoryName 'adf-test') | ConvertFrom-Json -AsHashtable
+    } finally { [Console]::SetError($previousError) }
+    Assert ($progressOutput.ToString().Contains("ADF_PROGRESS:pipelines:start") -and $progressOutput.ToString().Contains("ADF_PROGRESS:pipelines:2")) 'Worker reports collection starts and counts to stderr.'
+    Assert ($progressOutput.ToString().Contains('ADF_PROGRESS:managedPrivateEndpoints:2')) 'Worker reports the complete private endpoint count.'
+    Assert (-not $progressOutput.ToString().Contains('DO_NOT_EXPORT')) 'Progress contains no raw definitions or secrets.'
+    $progressOutput.Dispose()
     Assert ($inMemory.collections.pipelines.Count -eq 2) 'Worker inventory returns pure JSON in memory.'
     Assert (-not (($inMemory | ConvertTo-Json -Depth 50).Contains('DO_NOT_EXPORT'))) 'Worker inventory strips secrets.'
     $global:AdfExportMock.mode = 'no-networks'

@@ -23,26 +23,44 @@ window.AdfSession = {
     }
     return saved.inventory === this.historyKey(graph) ? saved.history : null;
   },
-  save(graph) {
+  async save(graph) {
     const metadata = {};
     for (const key of ["factoryName", "source", "exportedAt", "subscriptionId", "resourceGroupName"]) {
       if (typeof graph.metadata[key] === "string") metadata[key] = graph.metadata[key];
     }
     try {
-      sessionStorage.setItem("adf-current-graph", JSON.stringify({
+      const text = JSON.stringify({
         version: 1, nodes: [...graph.nodes.values()], edges: graph.edges, issues: graph.issues, metadata
-      }));
+      });
+      try { sessionStorage.setItem("adf-current-graph", text); }
+      catch (failure) {
+        if (failure.name !== "QuotaExceededError") throw failure;
+        const compressed = new Uint8Array(await new Response(
+          new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))
+        ).arrayBuffer());
+        let binary = "";
+        for (let offset = 0; offset < compressed.length; offset += 8192) {
+          binary += String.fromCharCode(...compressed.subarray(offset, offset + 8192));
+        }
+        sessionStorage.setItem("adf-current-graph", JSON.stringify({ version: 2, encoding: "gzip", data: btoa(binary) }));
+      }
     } catch (failure) {
       // Do not leave an older factory available to the metrics page after a failed save.
       try { sessionStorage.removeItem("adf-current-graph"); }
       catch (cleanupFailure) { console.error("No se pudo limpiar el inventario de la pestana.", cleanupFailure); }
-      throw new Error(`No se pudo compartir el inventario con la pagina de metricas (${failure.name}). Usa el portal por HTTP y revisa el almacenamiento de la pestana.`);
+      throw new Error(`No se pudo compartir el inventario con la pagina de metricas (${failure.name}), incluso con compresion si se excedio la cuota. Usa un navegador actualizado por HTTP y revisa el almacenamiento de la pestana.`);
     }
   },
-  read() {
+  async read() {
     const raw = sessionStorage.getItem("adf-current-graph");
     if (!raw) return null;
-    const data = JSON.parse(raw);
+    let data = JSON.parse(raw);
+    if (data.version === 2 && data.encoding === "gzip" && typeof data.data === "string") {
+      const compressed = Uint8Array.from(atob(data.data), character => character.charCodeAt(0));
+      data = JSON.parse(await new Response(
+        new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip"))
+      ).text());
+    }
     if (data.version !== 1 || !Array.isArray(data.nodes) || !Array.isArray(data.edges) || !Array.isArray(data.issues)) {
       throw new Error("El inventario compartido no tiene un formato valido. Vuelve a cargar el ADF.");
     }
